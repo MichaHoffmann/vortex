@@ -26,6 +26,8 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::Slice;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::Variant;
+use crate::arrays::VariantArray;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -33,7 +35,9 @@ use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builders::ArrayBuilder;
+use crate::builders::VariantBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -155,6 +159,29 @@ fn take_chunked_via_sort(
     let flat = flattener.finish(array.dtype(), ctx)?;
     let take_validity = Validity::from_mask(indices_mask, indices.dtype().nullability());
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
+}
+
+/// A canonical Variant keeps storage that it cannot merge as chunks, such as Parquet Variant
+/// values beside constant nulls. Reordering those chunks with another take would arrive here
+/// again, so append each run of consecutive rows in output order instead.
+fn take_variant_runs(
+    flat: &ArrayRef,
+    indices: &[u64],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let mut builder = VariantBuilder::new(flat.dtype().nullability());
+    let mut start = 0;
+    while start < indices.len() {
+        let mut end = start + 1;
+        while end < indices.len() && indices[end] == indices[end - 1] + 1 {
+            end += 1;
+        }
+        let rows = usize::try_from(indices[start])?..usize::try_from(indices[end - 1])? + 1;
+        let run = flat.slice(rows)?.execute::<VariantArray>(ctx)?;
+        builder.append_variant_array(&run, ctx)?;
+        start = end;
+    }
+    builder.finish_into_variant().map(IntoArray::into_array)
 }
 
 fn valid_indices_are_monotonic(indices: &[u64], indices_mask: &Mask) -> bool {
@@ -279,6 +306,12 @@ fn take_chunked(
         return Ok(flat);
     };
 
+    if indices_mask.all_true()
+        && let Some(variant) = flat.as_opt::<Variant>()
+        && variant.core_storage().is::<Chunked>()
+    {
+        return take_variant_runs(&flat, &final_take, ctx);
+    }
     // A single take restores original order and expands duplicates. Carrying the original index
     // validity makes null indices produce null outputs.
     let take_validity = Validity::from_mask(indices_mask, indices.dtype().nullability());
@@ -927,14 +960,19 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::Chunked;
     use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
+    use crate::arrays::Dict;
     use crate::arrays::DictArray;
     use crate::arrays::FixedSizeListArray;
     use crate::arrays::PiecewiseSequenceArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::StructArray;
+    use crate::arrays::VariantArray;
     use crate::arrays::chunked::ChunkedArrayExt;
+    use crate::arrays::dict::TakeExecute;
+    use crate::arrays::variant::VariantArraySlotsExt;
     use crate::assert_arrays_eq;
     use crate::compute::conformance::take::test_take_conformance;
     use crate::dtype::DType;
@@ -970,6 +1008,46 @@ mod tests {
             len,
         )?
         .into_array())
+    }
+
+    /// A canonical Variant keeps storage that it cannot merge as chunks. An unordered take
+    /// gathers its rows from those chunks once, and does not take from them again.
+    #[test]
+    fn test_take_unordered_variant_chunks() -> VortexResult<()> {
+        let variant =
+            |value: i32| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable));
+        let dtype = DType::Variant(Nullability::NonNullable);
+        let values = ChunkedArray::try_new(
+            [1, 2, 3]
+                .into_iter()
+                .map(|value| ConstantArray::new(variant(value), 1).into_array())
+                .collect::<Vec<_>>(),
+            dtype.clone(),
+        )?;
+        let array = ChunkedArray::try_new(
+            vec![
+                VariantArray::try_new(values.into_array(), None)?.into_array(),
+                ConstantArray::new(variant(9), 2).into_array(),
+            ],
+            dtype,
+        )?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let indices = buffer![3u64, 0, 4, 2, 1].into_array();
+        let taken = <Chunked as TakeExecute>::take(array.as_view(), &indices, &mut ctx)?
+            .ok_or_else(|| vortex_error::vortex_err!("expected a taken array"))?
+            .execute::<VariantArray>(&mut ctx)?;
+
+        assert!(!taken.core_storage().is::<Dict>());
+        for (row, expected) in [9, 1, 9, 3, 2].into_iter().enumerate() {
+            let scalar = taken.execute_scalar(row, &mut ctx)?;
+            let value = scalar
+                .as_variant()
+                .value()
+                .and_then(|value| value.as_primitive().as_::<i32>());
+            assert_eq!(value, Some(expected), "row {row}");
+        }
+        Ok(())
     }
 
     #[test]
