@@ -24,7 +24,6 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
 use super::apply_shredding;
-use super::reshred::parquet_core;
 use super::visit_rows;
 use crate::ParquetVariant;
 
@@ -290,9 +289,8 @@ fn collect_shreddable_chunks(
         return Ok(());
     }
     let variant = array.execute::<VariantArray>(ctx)?;
-    if (variant.shredded().is_some()
-        || VariantShred::can_shred(variant.core_storage(), ctx.session()))
-        && parquet_core(variant.core_storage(), ctx)?
+    if variant.shredded().is_some()
+        || VariantShred::can_shred(variant.core_storage(), ctx.session())
     {
         chunks.push(variant.into_array());
     }
