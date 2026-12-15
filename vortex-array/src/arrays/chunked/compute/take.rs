@@ -27,6 +27,7 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::Slice;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::Variant;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -34,6 +35,7 @@ use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::builtins::ArrayBuiltins;
@@ -198,13 +200,6 @@ fn take_chunked(
         return take_chunked_sorted(array, indices_values);
     }
 
-    // `VariantBuilder` can emit a `VariantArray` whose `core_storage` is still a `ChunkedArray`
-    // when chunks have incompatible shredding schemas, so a post-flatten `flat.take(final_take)`
-    // would recurse back into `take_chunked`. Materialize runs directly in output order instead.
-    if array.dtype().is_variant() {
-        return take_chunked_in_order(array, &indices, indices_mask);
-    }
-
     // For a small unsorted fixed-size-list take over a small number of chunks, sorting has lower
     // fixed overhead and lets the nested elements filter in source order. Larger, monotonic, and
     // non-nested takes use bucketing.
@@ -287,6 +282,15 @@ fn take_chunked(
     let Some(final_take) = final_take else {
         return Ok(flat);
     };
+
+    // Grouping compatible Variant storage avoids building one shredded tree per output run.
+    // If the builder couldn't merge the cores, reordering the chunked core could recurse
+    // into this same take. Only then fall back to gathering runs in output order.
+    if let Some(variant) = flat.as_opt::<Variant>()
+        && variant.core_storage().is::<Chunked>()
+    {
+        return take_chunked_in_order(array, &indices, indices_mask);
+    }
 
     // A single take restores original order and expands duplicates. Carrying the original index
     // validity makes null indices produce null outputs.

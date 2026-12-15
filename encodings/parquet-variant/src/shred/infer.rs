@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 
 use parquet_variant::Variant as PqVariant;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -23,9 +26,13 @@ use vortex_functions::variant_get::VariantPathElement;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
-use super::apply_shredding;
+use super::object::complete_scalar;
+use super::object::typed_object;
+use super::rewrite;
 use super::visit_rows;
 use crate::ParquetVariant;
+use crate::ParquetVariantArraySlotsExt;
+use crate::unify_variant_shredding;
 
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
@@ -163,6 +170,15 @@ impl InferredShredding {
             super::shredding_type(schema)?;
         }
 
+        self.infer_chunks(&chunks, true, ctx)
+    }
+
+    fn infer_chunks(
+        &self,
+        chunks: &[ArrayRef],
+        use_columns: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<DType>> {
         let mut root = Node::default();
         // Seed exclusions before visiting the sample so dynamic keys in skipped objects
         // cannot use up the node budget for other fields.
@@ -179,11 +195,28 @@ impl InferredShredding {
         let mut sampled = 0usize;
         let mut remaining_nodes = MAX_TRACKED_NODES;
         for chunk in chunks {
-            // Infer from complete logical rows using the same path as explicit unshredding.
-            let storage = apply_shredding(chunk, None, ctx)?;
-            visit_rows(&storage.as_::<ParquetVariant>(), ctx, |_, value| {
+            let storage = unify_variant_shredding(chunk.clone(), ctx)?;
+            let array = storage.as_::<ParquetVariant>();
+            if use_columns
+                && remaining_nodes > 0
+                && let Some(rows) =
+                    root.observe_columns(array, self.max_depth, &mut remaining_nodes, ctx)?
+            {
+                // At the node limit, first occurrence in row order decides which paths fit.
+                if remaining_nodes == 0 {
+                    drop(root);
+                    return self.infer_chunks(chunks, false, ctx);
+                }
+                sampled += rows;
+                continue;
+            }
+            let plain = rewrite(array, None, ctx)?;
+            visit_rows(&plain.as_::<ParquetVariant>(), ctx, |value| {
                 sampled += 1;
-                root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
+                if let Some(value) = value {
+                    root.observe(&value, 0, self.max_depth, &mut remaining_nodes)?;
+                }
+                Ok(())
             })?;
         }
 
@@ -317,6 +350,92 @@ struct Node {
 }
 
 impl Node {
+    /// Count complete string fields from the columns themselves. Unification ensures that
+    /// the residual object contains only siblings. For nested or partial fields, observe
+    /// complete logical rows instead, before changing any counts.
+    fn observe_columns(
+        &mut self,
+        array: ArrayView<'_, ParquetVariant>,
+        max_depth: usize,
+        remaining_nodes: &mut usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<usize>> {
+        let Some(object) = typed_object(array, ctx)? else {
+            return Ok(None);
+        };
+        if object.names().len() > MAX_TRACKED_NODES {
+            return Ok(None);
+        }
+        let mut columns = Vec::with_capacity(object.names().len());
+        for field in object.iter_unmasked_fields() {
+            let Some(typed) = complete_scalar(field, ctx)? else {
+                return Ok(None);
+            };
+            if !typed.dtype().is_utf8() {
+                return Ok(None);
+            }
+            columns.push(typed);
+        }
+        let valid = object.validity()?.execute_mask(array.len(), ctx)?;
+        let rows = valid.true_count();
+        if self.excluded || max_depth == 0 {
+            self.objects += rows;
+            return Ok(Some(rows));
+        }
+        for (name, column) in object.names().iter().zip(columns) {
+            let present = &valid & &column.validity()?.execute_mask(array.len(), ctx)?;
+            if present.all_false() {
+                continue;
+            }
+            if !self.fields.contains_key(name.as_ref()) {
+                if *remaining_nodes == 0 {
+                    break;
+                }
+                *remaining_nodes -= 1;
+            }
+            let field = self.fields.entry(name.as_ref().to_owned()).or_default();
+            if field.excluded {
+                continue;
+            }
+            let values = column.execute::<VarBinViewArray>(ctx)?;
+            let bytes = values
+                .views()
+                .iter()
+                .zip(present.iter())
+                .filter(|(_, valid)| *valid)
+                .map(|(view, _)| view.len() as usize)
+                .fold(0, usize::saturating_add);
+            field.observe_strings(present.true_count(), bytes);
+        }
+        if let Some(value) = array.value()
+            && !value.all_invalid(ctx)?
+        {
+            visit_rows(&array, ctx, |value| match value {
+                Some(value @ PqVariant::Object(_)) => {
+                    self.observe(&value, 0, max_depth, remaining_nodes)
+                }
+                None => {
+                    self.objects += 1;
+                    Ok(())
+                }
+                _ => vortex_bail!("expected an object in the residual of a typed object"),
+            })?;
+        } else {
+            self.objects += rows;
+        }
+        Ok(Some(rows))
+    }
+
+    fn observe_strings(&mut self, rows: usize, bytes: usize) {
+        let scalar = self.scalar.get_or_insert_with(|| Candidate {
+            dtype: DType::Utf8(Nullability::Nullable),
+            rows: 0,
+            bytes: 0,
+        });
+        scalar.rows += rows;
+        scalar.bytes = scalar.bytes.saturating_add(bytes);
+    }
+
     fn observe(
         &mut self,
         variant: &PqVariant<'_, '_>,
@@ -349,28 +468,9 @@ impl Node {
                     }
                 }
             }
-            other => {
-                let nullable = Nullability::Nullable;
-                let (dtype, bytes) = match other {
-                    PqVariant::String(s) => (DType::Utf8(nullable), s.len()),
-                    PqVariant::ShortString(s) => (DType::Utf8(nullable), s.as_str().len()),
-                    _ => {
-                        self.others += 1;
-                        return Ok(());
-                    }
-                };
-                let scalar = self.scalar.get_or_insert_with(|| Candidate {
-                    dtype: dtype.clone(),
-                    rows: 0,
-                    bytes: 0,
-                });
-                if scalar.dtype == dtype {
-                    scalar.rows += 1;
-                    scalar.bytes = scalar.bytes.saturating_add(bytes);
-                } else {
-                    self.others += 1;
-                }
-            }
+            PqVariant::String(s) => self.observe_strings(1, s.len()),
+            PqVariant::ShortString(s) => self.observe_strings(1, s.as_str().len()),
+            _ => self.others += 1,
         }
         Ok(())
     }

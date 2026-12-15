@@ -90,7 +90,7 @@ fn rewrite(
         if target.is_none() {
             return Ok(array.array().clone());
         }
-        visit_rows(&array, ctx, |_, _| Ok(()))?;
+        visit_rows(&array, ctx, |_| Ok(()))?;
     }
     let mut rows = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     if array.typed_value().is_some() {
@@ -108,10 +108,11 @@ fn rewrite(
 
 /// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
 /// binary storage. Validate the bytes before handing them to the Arrow shredder.
+/// Skip SQL nulls. A missing residual (`None`) is distinct from an encoded Variant null.
 fn visit_rows(
     array: &ArrayView<'_, ParquetVariant>,
     ctx: &mut ExecutionCtx,
-    mut visit: impl FnMut(usize, PqVariant<'_, '_>) -> VortexResult<()>,
+    mut visit: impl FnMut(Option<PqVariant<'_, '_>>) -> VortexResult<()>,
 ) -> VortexResult<()> {
     let value = array
         .value()
@@ -126,12 +127,10 @@ fn visit_rows(
     let values = values.resolved_views();
     for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
         if valid {
-            let value = if present {
-                PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
-            } else {
-                PqVariant::Null
-            };
-            visit(row, value)?;
+            let value = present
+                .then(|| PqVariant::try_new(metadata.bytes(row), values.bytes(row)))
+                .transpose()?;
+            visit(value)?;
         }
     }
     Ok(())

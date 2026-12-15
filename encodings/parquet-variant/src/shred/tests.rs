@@ -13,6 +13,7 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
@@ -140,6 +141,35 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
             ("kind", utf8()),
         ]))
     );
+    Ok(())
+}
+
+#[test]
+fn ranks_complete_columns_and_residual_fields_together() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some(r#"{"a":"longer","z":"x"}"#),
+        Some(r#"{"a":"longer"}"#),
+        Some(r#"{"z":"y"}"#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let a = object(&[("a", utf8())]);
+    let z = object(&[("z", utf8())]);
+    // Both occur in two of three valid rows. The shorter strings win regardless
+    // of which field is already typed, or whether there is a residual at all.
+    let policy = InferredShredding::default()
+        .with_min_presence_percent(66)
+        .with_max_fields(1);
+    for schema in [a, z.clone(), object(&[("a", utf8()), ("z", utf8())])] {
+        let typed = shred_into(raw.clone(), schema)?;
+        assert_eq!(policy.infer_schema(&typed, &mut ctx)?, Some(z.clone()));
+        let excluded = policy.clone().with_excluded_paths([VariantPath::field("z")]);
+        assert_eq!(
+            excluded.infer_schema(&typed, &mut ctx)?,
+            Some(object(&[("a", utf8())]))
+        );
+    }
     Ok(())
 }
 
@@ -274,6 +304,50 @@ fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> 
     let plain = shred_into(again, DType::Variant(Nullability::Nullable))?;
     assert!(plain.as_::<Variant>().shredded().is_none());
     assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn interleaved_take_merges_wrapped_storage() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let typed = shred_into(raw.clone(), object(&[("kind", utf8())]))?;
+    let typed = typed.as_::<Variant>();
+    // File scans can return an already canonicalized unshredded core.
+    let core = VariantArray::try_new(typed.core_storage().clone(), None)?;
+    let wrapped = VariantArray::try_new(core.into_array(), typed.shredded().cloned())?.into_array();
+    let chunks = ChunkedArray::from_iter([wrapped.slice(0..2)?, wrapped.slice(2..4)?]);
+    let indices = PrimitiveArray::from_iter([3u64, 0, 2, 1, 3, 0]).into_array();
+    let taken = chunks
+        .into_array()
+        .take(indices.clone())?
+        .execute::<VariantArray>(&mut ctx)?;
+    assert!(taken.core_storage().is::<ParquetVariant>());
+    assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn infers_and_reshreds_reblocked_objects() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let kind = object(&[("kind", utf8())]);
+    let typed = shred_into(raw.clone(), kind.clone())?;
+    let reblocked = ChunkedArray::from_iter([typed.slice(0..2)?, typed.slice(2..4)?])
+        .into_array()
+        .execute::<VariantArray>(&mut ctx)?
+        .into_array();
+    let policy = InferredShredding::default();
+    assert_eq!(
+        policy.infer_schema(&reblocked, &mut ctx)?,
+        inferred(&policy)?
+    );
+    let same = shred_into(reblocked, kind)?;
+    assert_arrays_eq!(same, raw, &mut ctx);
+
+    // A field's own residual changes what can safely be inferred from its typed child.
+    let mixed = shred_into(raw.clone(), object(&[("mixed", utf8())]))?;
+    assert_eq!(policy.infer_schema(&mixed, &mut ctx)?, inferred(&policy)?);
     Ok(())
 }
 

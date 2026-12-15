@@ -17,6 +17,7 @@ use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::MaskedArray;
 use crate::arrays::StructArray;
+use crate::arrays::Variant;
 use crate::arrays::VariantArray;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::struct_::StructArrayExt;
@@ -251,6 +252,14 @@ impl VariantBuilder {
         core_storage: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        // An already canonicalized storage child may wrap its physical storage. Look through
+        // unshredded wrappers so the storage builder can still merge adjacent chunks. Do this
+        // before dispatch, not in `in_core`: storage without a builder can execute to itself.
+        if let Some(variant) = core_storage.as_opt::<Variant>()
+            && variant.shredded().is_none()
+        {
+            return self.append_core_storage(variant.core_storage(), ctx);
+        }
         if core_storage.dtype() == &self.dtype {
             return core_storage.append_to_builder(self, ctx);
         }
