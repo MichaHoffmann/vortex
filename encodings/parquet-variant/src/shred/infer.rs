@@ -10,6 +10,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -22,6 +23,7 @@ use vortex_functions::variant_get::VariantPathElement;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 
+use super::reshred::Utf8Columns;
 use super::visit_rows;
 use crate::ParquetVariant;
 use crate::arrow::PrepareMode;
@@ -38,6 +40,9 @@ const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 /// A bounded prefix selects fields with string values among non-null observations.
 /// Explicit overrides take priority over inference, including on later samples.
 ///
+/// A sample can be shredded already. Its typed columns count as the values they hold, so that a
+/// field counts the same wherever its values are stored.
+///
 /// Every [`with_resample_interval`](Self::with_resample_interval) unshredded rows, the writer
 /// re-samples to adapt to schema drift while keeping per-chunk overhead at zero.
 #[derive(Clone, Debug)]
@@ -49,6 +54,7 @@ pub struct InferredShredding {
     max_fields: usize,
     min_presence_percent: usize,
     resample_interval: Option<u64>,
+    each_chunk: bool,
 }
 
 impl Default for InferredShredding {
@@ -61,6 +67,7 @@ impl Default for InferredShredding {
             max_fields: 64,
             min_presence_percent: 1,
             resample_interval: Some(DEFAULT_RESAMPLE_INTERVAL),
+            each_chunk: false,
         }
     }
 }
@@ -127,6 +134,13 @@ impl InferredShredding {
         self
     }
 
+    /// Infers a schema for each chunk from its own leading rows, instead of keeping one across
+    /// chunks. The chunks of sorted rows can each have fields of their own.
+    pub fn for_each_chunk(mut self) -> Self {
+        self.each_chunk = true;
+        self
+    }
+
     /// Disables periodic re-sampling, keeping the initial inferred schema for the whole column.
     pub fn without_resampling(mut self) -> Self {
         self.resample_interval = None;
@@ -136,11 +150,16 @@ impl InferredShredding {
 
 impl VariantShreddingPolicy for InferredShredding {
     fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
-        let due = last_chunk.is_none()
+        let due = self.each_chunk
+            || last_chunk.is_none()
             || self
                 .resample_interval
                 .is_some_and(|interval| run_rows >= interval);
         due.then_some(self.max_sampled_rows)
+    }
+
+    fn sample_spans_chunks(&self) -> bool {
+        !self.each_chunk
     }
 
     fn schema(&self, sample: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
@@ -149,7 +168,7 @@ impl VariantShreddingPolicy for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from the leading rows of an unshredded Parquet Variant array.
+    /// Infers a shredding schema from the leading rows of a Parquet Variant array.
     pub fn infer_schema(
         &self,
         array: &ArrayRef,
@@ -178,16 +197,30 @@ impl InferredShredding {
         let mut sampled = 0usize;
         let mut remaining_nodes = MAX_TRACKED_NODES;
         for chunk in chunks {
-            let storage = prepare_variant_for_export_with_mode(
-                chunk,
-                None,
-                PrepareMode::ExportShredded,
-                ctx,
-            )?;
-            visit_rows(&storage.as_::<ParquetVariant>(), ctx, |_, value| {
+            let storage =
+                prepare_variant_for_export_with_mode(chunk, None, PrepareMode::Unify, ctx)?;
+            // A column that holds every value of a field is counted, not unshredded.
+            let columns = Utf8Columns::take(storage.as_::<ParquetVariant>(), |_| true, ctx)?;
+            let rest = columns.unshredded_rest(ctx)?;
+            let objects = columns.objects.execute_mask(rest.len(), ctx)?;
+            visit_rows(&rest.as_::<ParquetVariant>(), ctx, |row, value| {
                 sampled += 1;
+                // An object whose fields are all in columns has no residual value.
+                if matches!(value, PqVariant::Null) && objects.value(row) {
+                    root.objects += 1;
+                    return Ok(());
+                }
                 root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
             })?;
+            for (name, column) in &columns.fields {
+                root.observe_column(
+                    name.as_ref(),
+                    column,
+                    self.max_depth,
+                    &mut remaining_nodes,
+                    ctx,
+                )?;
+            }
         }
 
         let percent = self.min_presence_percent;
@@ -292,8 +325,8 @@ fn collect_shreddable_chunks(
     }
     let variant = array.execute::<VariantArray>(ctx)?;
     let variant = VariantShred::resolve_storage(variant, ctx)?;
-    if variant.shredded().is_none()
-        && VariantShred::can_shred(variant.core_storage(), ctx.session())
+    if variant.shredded().is_some()
+        || VariantShred::can_shred(variant.core_storage(), ctx.session())
     {
         chunks.push(variant.into_array());
     }
@@ -374,6 +407,54 @@ impl Node {
                     self.others += 1;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Observes the typed `column` of the field `name` of the objects at this path, which holds
+    /// every value of the field.
+    fn observe_column(
+        &mut self,
+        name: &str,
+        column: &ArrayRef,
+        max_depth: usize,
+        remaining_nodes: &mut usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let rows = column.valid_count(ctx)?;
+        if self.excluded || max_depth == 0 || rows == 0 {
+            return Ok(());
+        }
+        if !self.fields.contains_key(name) {
+            if *remaining_nodes == 0 {
+                return Ok(());
+            }
+            *remaining_nodes -= 1;
+        }
+        let field = self.fields.entry(name.to_owned()).or_default();
+        if field.excluded {
+            return Ok(());
+        }
+        let dtype = DType::Utf8(Nullability::Nullable);
+        let scalar = field.scalar.get_or_insert_with(|| Candidate {
+            dtype: dtype.clone(),
+            rows: 0,
+            bytes: 0,
+        });
+        if scalar.dtype == dtype {
+            let valid = column.validity()?.execute_mask(column.len(), ctx)?;
+            let values = column.clone().execute::<VarBinViewArray>(ctx)?;
+            let values = values.resolved_views();
+            let bytes = valid
+                .iter()
+                .enumerate()
+                .filter(|(_, valid)| *valid)
+                .map(|(row, _)| values.bytes(row).len())
+                .sum();
+            scalar.rows += rows;
+            scalar.bytes = scalar.bytes.saturating_add(bytes);
+        } else {
+            field.others += rows;
         }
         Ok(())
     }

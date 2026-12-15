@@ -230,6 +230,7 @@ mod tests {
     use arrow_array::builder::BinaryViewBuilder;
     use arrow_schema::DataType;
     use arrow_schema::Field;
+    use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
     use parquet_variant_compute::ShreddedSchemaBuilder;
     use parquet_variant_compute::VariantArray as ArrowVariantArray;
     use parquet_variant_compute::json_to_variant;
@@ -514,7 +515,7 @@ mod tests {
     fn typed_value_variant_array() -> VortexResult<ArrayRef> {
         let mut metadata = BinaryViewBuilder::new();
         for _ in 0..3 {
-            metadata.append_value(b"\x01\x00");
+            metadata.append_value(EMPTY_VARIANT_METADATA_BYTES);
         }
         let metadata: ArrowArrayRef = Arc::new(metadata.finish());
         let typed_value: ArrowArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));

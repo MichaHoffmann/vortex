@@ -48,12 +48,16 @@ use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-/// Shreds an unshredded Variant by a schema.
+/// Shreds a Variant by a schema.
 ///
 /// The schema is a tree of the typed columns to shred into: a struct for an object, a list for
 /// an array, and any other dtype for a typed leaf. The result holds the same values as the input.
 /// Each value that fits the schema moves into the shredded child, and the core storage keeps the
 /// rest. So the schema only says where the values are stored, not what they are.
+///
+/// A Variant that is shredded already is shredded again: values that its typed columns hold
+/// and that do not fit the schema go back into the core storage. A schema that is a Variant
+/// has no typed column, so all of them do.
 ///
 /// The shredded child follows the shape of the schema, but its dtype is not the schema: a leaf
 /// can be a Variant, which also holds the values of other types.
@@ -94,7 +98,8 @@ impl VariantShred {
         Ok(variant)
     }
 
-    /// Returns whether `core` can be shredded by a kernel registered in `session`.
+    /// Returns whether a kernel registered in `session` can shred `core`: the core storage of
+    /// a Variant that is not shredded, or a shredded Variant itself.
     pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
         let current = unwrap_masked(core);
         session
@@ -248,7 +253,8 @@ impl ScalarFnVTable for VariantShred {
         };
         vortex_ensure!(
             variant.shredded().is_none(),
-            "VariantShred takes a Variant that is not shredded"
+            "Variant storage {} has no kernel to shred a shredded Variant again",
+            variant.core_storage().encoding_id()
         );
         let core = variant.core_storage();
         if let Some(masked) = core.as_opt::<Masked>() {
@@ -607,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_storage_and_already_shredded_input() -> VortexResult<()> {
+    fn rejects_storage_without_a_kernel() -> VortexResult<()> {
         let schema = DType::Primitive(PType::I32, Nullability::Nullable);
         let core = ConstantArray::new(Scalar::variant(Scalar::from(5i32)), 2).into_array();
 
@@ -653,7 +659,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Already-shredded Variant input must also be rejected.
+        // So must a shredded Variant, when no kernel shreds one again.
         let session = shredding_session();
         let mut ctx = session.create_execution_ctx();
         let already_shredded = VariantArray::try_new(
@@ -664,9 +670,10 @@ mod tests {
         let err = VariantShred::try_new(already_shredded, schema)?
             .into_array()
             .execute::<VariantArray>(&mut ctx)
-            .expect_err("already-shredded Variant must fail");
+            .expect_err("shredded Variant without a kernel must fail");
         assert!(
-            err.to_string().contains("not shredded"),
+            err.to_string()
+                .contains("has no kernel to shred a shredded Variant again"),
             "unexpected error: {err}"
         );
         Ok(())

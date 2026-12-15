@@ -235,7 +235,7 @@ fn is_shadowed_residual_error(err: &ArrowError) -> bool {
 
 /// Merges the `typed_value` of Parquet Variant storage into its `value`, giving storage with the
 /// same rows and no `typed_value`.
-fn unshred_storage<T: ParquetVariantArrayExt>(
+pub(crate) fn unshred_storage<T: ParquetVariantArrayExt>(
     parquet_array: &T,
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,

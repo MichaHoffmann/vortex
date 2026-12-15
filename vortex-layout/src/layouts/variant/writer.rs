@@ -42,6 +42,7 @@ use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
 use super::sample::sample_prefix;
 use super::sample::sample_rows;
+use super::sample::shreddable;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
@@ -81,7 +82,7 @@ impl VariantStrategy {
         }
     }
 
-    /// Applies a schema policy to unshredded batches of this Variant stream.
+    /// Applies a schema policy to the batches of this Variant stream.
     pub fn with_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
         self.shredding = Some(policy);
         self
@@ -130,14 +131,15 @@ impl LayoutStrategy for VariantStrategy {
             if policy.is_some() {
                 variant = VariantShred::resolve_storage(variant, &mut exec)?;
             }
-            let policy_handled = policy.is_some()
-                && variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), session);
-            if let Some(policy) = policy.filter(|_| policy_handled) {
+            let input = policy.and_then(|_| shreddable(&variant, session));
+            if let (Some(policy), Some(input)) = (policy, input) {
                 if let Some(rows) = pending_sample.take() {
                     run_rows = 0;
                     let sample = sample_rows(&chunk, &defined, rows)?;
-                    if sample.len() < rows && chunk.nbytes() < MAX_BUFFERED_BYTES {
+                    if sample.len() < rows
+                        && policy.sample_spans_chunks()
+                        && chunk.nbytes() < MAX_BUFFERED_BYTES
+                    {
                         // Close any open run before waiting for more chunks or splitting
                         // `sample_eof`: a prior writer can hold an earlier sequence ID that
                         // blocks sibling columns, and replaying at EOF assigns sequence IDs
@@ -161,13 +163,15 @@ impl LayoutStrategy for VariantStrategy {
                     }
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
-                if let Some(active_schema) = &schema {
-                    variant = VariantShred::try_new(
-                        variant.core_storage().clone(),
-                        active_schema.clone(),
-                    )?
-                    .into_array()
-                    .execute::<VariantArray>(&mut exec)?;
+                // Without a schema, a chunk has no typed column: one that is shredded loses its own.
+                let unshredded = variant
+                    .shredded()
+                    .is_some()
+                    .then(|| DType::Variant(dtype.nullability()));
+                if let Some(active_schema) = schema.clone().or(unshredded) {
+                    variant = VariantShred::try_new(input, active_schema)?
+                        .into_array()
+                        .execute::<VariantArray>(&mut exec)?;
                 }
                 run_rows = run_rows.saturating_add(chunk_rows as u64);
                 pending_sample = policy.sample_rows(run_rows, Some(&variant));

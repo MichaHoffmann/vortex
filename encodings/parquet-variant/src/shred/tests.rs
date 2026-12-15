@@ -192,8 +192,10 @@ fn shreds_strings_alone(#[case] leaf: DType) -> VortexResult<()> {
 }
 
 #[test]
-fn does_not_shred_a_shredded_variant() -> VortexResult<()> {
-    assert!(shred_into(shredded()?, object(&[("kind", utf8())])).is_err());
+fn shreds_a_shredded_variant_again() -> VortexResult<()> {
+    let again = shred_into(shredded()?, object(&[("kind", utf8())]))?;
+    assert_eq!(shredded_names(again.clone())?, ["kind"]);
+    assert_arrays_eq!(again, variants()?, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 

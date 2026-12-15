@@ -248,8 +248,8 @@ impl VariantShreddingPolicy for CheckShreddingSample {
 #[rstest]
 #[case::no_lookahead(0, 0, false)]
 #[case::row_limit(2, 2, false)]
-#[case::short_at_eof(100, 4, false)]
-#[case::byte_limit(100, 3, true)]
+#[case::short_at_eof(100, 10, false)]
+#[case::byte_limit(100, 9, true)]
 #[tokio::test]
 async fn shredding_replays_the_probe_in_order(
     #[case] sample_rows: usize,
@@ -282,7 +282,8 @@ async fn shredding_replays_the_probe_in_order(
     let calls = Arc::new(AtomicUsize::new(0));
     let policy = CheckShreddingSample {
         rows: sample_rows,
-        expected: variants(&session, &rows)?.slice(0..expected_len)?,
+        // A sample takes the rows of every chunk, shredded already or not.
+        expected: input.slice(0..expected_len)?,
         calls: Arc::clone(&calls),
     };
     let builder = WriteStrategyBuilder::from_session(&session).with_variant_shredding(policy);

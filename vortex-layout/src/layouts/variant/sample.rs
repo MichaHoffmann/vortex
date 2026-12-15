@@ -18,6 +18,7 @@ use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
+use vortex_session::VortexSession;
 
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -50,6 +51,17 @@ impl SamplingStream {
         }
         self.input.try_next().await
     }
+}
+
+/// Returns what a kernel in `session` can shred of `variant`, if any: a shredded Variant as
+/// a whole, and one that is not by its core storage.
+pub(super) fn shreddable(variant: &VariantArray, session: &VortexSession) -> Option<ArrayRef> {
+    let input = if variant.shredded().is_some() {
+        variant.clone().into_array()
+    } else {
+        variant.core_storage().clone()
+    };
+    VariantShred::can_shred(&input, session).then_some(input)
 }
 
 /// Only visible rows count toward the sample. Filtering keeps the column dtype even
@@ -93,9 +105,7 @@ pub(super) async fn sample_prefix(
         if !chunk.is_empty() {
             let variant = chunk.clone().execute::<VariantArray>(ctx)?;
             let variant = VariantShred::resolve_storage(variant, ctx)?;
-            if variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), ctx.session())
-            {
+            if shreddable(&variant, ctx.session()).is_some() {
                 let visible = sample_rows(&chunk, &defined, remaining)?;
                 remaining -= visible.len();
                 if !visible.is_empty() {

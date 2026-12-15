@@ -38,6 +38,7 @@ use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::dict::TakeExecuteAdaptor;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -47,6 +48,7 @@ use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::slice::SliceExecuteAdaptor;
 use vortex_array::arrays::slice::SliceKernel;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -83,6 +85,7 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
+use crate::shred::reshred;
 use crate::shred::shred;
 
 pub(crate) fn initialize(session: &VortexSession) {
@@ -114,6 +117,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
+    kernels.register_execute_parent_kernel(VariantShred.id(), Variant, VariantReshredKernel);
     kernels.register_execute_parent_kernel(
         JsonToVariant.id(),
         Extension,
@@ -127,8 +131,8 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
 }
 
-/// Shreds unshredded storage. Storage that is shredded already is left to
-/// [`VariantShred`] itself, which rejects it.
+/// Shreds unshredded storage. A Variant that is shredded already is left to
+/// [`VariantReshredKernel`].
 #[derive(Default, Debug)]
 struct VariantShredKernel;
 
@@ -161,6 +165,34 @@ impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
 
         shred(
             &array,
+            parent.options.schema(),
+            parent.dtype().is_nullable(),
+            ctx,
+        )
+        .map(Some)
+    }
+}
+
+/// Shreds a shredded Variant again, by another schema.
+#[derive(Default, Debug)]
+struct VariantReshredKernel;
+
+impl ExecuteParentKernel<Variant> for VariantReshredKernel {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Variant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 || array.shredded().is_none() {
+            return Ok(None);
+        }
+
+        reshred(
+            array,
             parent.options.schema(),
             parent.dtype().is_nullable(),
             ctx,
