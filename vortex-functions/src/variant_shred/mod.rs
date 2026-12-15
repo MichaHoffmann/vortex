@@ -53,7 +53,10 @@ pub(crate) fn initialize(session: &VortexSession) {
     kernels.register_reduce_parent_rule(VariantShred, Masked, const { &VariantShredMaskedRule });
 }
 
-/// Shreds an unshredded Variant by a schema.
+/// Shreds a Variant by a schema, replacing any previous shredding.
+///
+/// A root Variant schema requests unshredded storage. Its nullability is ignored, as the
+/// result always has the input dtype.
 ///
 /// The schema is a tree of the typed columns to shred into: a struct for an object, a list for
 /// an array, and any other dtype for a typed leaf. The result holds the same values as the input.
@@ -78,7 +81,8 @@ impl VariantShred {
         ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
     }
 
-    /// Returns whether `core` can be shredded by a kernel registered in `session`.
+    /// Checks for a registered kernel on raw core storage or a canonical shredded Variant.
+    /// A canonical kernel may still decline a particular underlying storage encoding.
     pub fn can_shred(core: &ArrayRef, session: &VortexSession) -> bool {
         let current = unwrap_masked(core);
         session
@@ -246,7 +250,8 @@ impl ScalarFnVTable for VariantShred {
         };
         vortex_ensure!(
             variant.shredded().is_none(),
-            "VariantShred takes a Variant that is not shredded"
+            "Variant storage {} has no kernel to reshred it",
+            variant.core_storage().encoding_id()
         );
         let core = variant.core_storage();
         if Self::can_shred(core, ctx.session()) {
@@ -607,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_storage_and_already_shredded_input() -> VortexResult<()> {
+    fn rejects_storage_without_a_matching_kernel() -> VortexResult<()> {
         let schema = DType::Primitive(PType::I32, Nullability::Nullable);
         let core = ConstantArray::new(Scalar::variant(Scalar::from(5i32)), 2).into_array();
 
@@ -656,7 +661,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Already-shredded Variant input must also be rejected.
+        // A kernel for the core alone cannot handle an existing shredded child.
         let session = shredding_session();
         let mut ctx = session.create_execution_ctx();
         let already_shredded = VariantArray::try_new(
@@ -669,7 +674,7 @@ mod tests {
             .execute::<VariantArray>(&mut ctx)
             .expect_err("already-shredded Variant must fail");
         assert!(
-            err.to_string().contains("not shredded"),
+            err.to_string().contains("has no kernel to reshred it"),
             "unexpected error: {err}"
         );
         Ok(())
