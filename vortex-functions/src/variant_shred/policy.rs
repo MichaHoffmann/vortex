@@ -14,8 +14,8 @@ use vortex_error::VortexResult;
 /// The writer calls [`sample_rows`](Self::sample_rows) with `last_chunk = None` (`run_rows == 0`)
 /// to schedule the initial decision, and with `last_chunk = Some(&variant)` after processing each
 /// eligible chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
-/// `Some(n)`, the writer buffers up to `n` eligible rows on the next eligible chunk and calls
-/// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
+/// `Some(n)`, the writer samples up to `n` visible rows, evenly spaced within each eligible
+/// chunk, and calls [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
 /// values unshredded. By default a pre-shredded batch keeps its own schema. A policy that
 /// opts into [reshredding](Self::reshred) also samples and counts those batches, and
 /// returning `None` folds their typed values back into storage. Columns may be written concurrently.

@@ -36,16 +36,16 @@ use crate::arrow::prepare_variant_for_export_with_mode;
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
 
-/// Default number of eligible rows written before re-sampling to pick up schema drift.
-const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
+/// Reconsider the schema at each large input chunk while amortizing inference on small batches.
+const DEFAULT_RESAMPLE_INTERVAL: u64 = 65_536;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// A bounded prefix selects fields with string values among non-null observations.
+/// A bounded sample across the input selects fields with string values among non-null observations.
 /// Explicit overrides take priority over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) eligible rows, the writer
-/// re-samples to adapt to schema drift while keeping per-chunk overhead at zero.
+/// re-samples to adapt to schema drift. Small batches share the same decision.
 #[derive(Clone, Debug)]
 pub struct InferredShredding {
     overrides: Option<DType>,
@@ -65,7 +65,7 @@ impl Default for InferredShredding {
             max_sampled_rows: 1024,
             max_depth: 4,
             max_fields: 64,
-            min_presence_percent: 1,
+            min_presence_percent: 5,
             resample_interval: Some(DEFAULT_RESAMPLE_INTERVAL),
         }
     }
@@ -120,14 +120,14 @@ impl InferredShredding {
     }
 
     /// Shreds a field only if at least `percent` percent of the sampled rows have it. The
-    /// default is 1.
+    /// default is 5. Pin important sparse fields with [`Self::with_overrides`].
     pub fn with_min_presence_percent(mut self, percent: usize) -> Self {
         self.min_presence_percent = percent.min(100);
         self
     }
 
     /// Re-samples after at least `rows` eligible rows have been written under the active schema.
-    /// The default is 1,000,000.
+    /// The default is 65,536.
     pub fn with_resample_interval(mut self, rows: u64) -> Self {
         self.resample_interval = Some(rows.max(1));
         self
@@ -155,14 +155,22 @@ impl VariantShreddingPolicy for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from the leading rows of a Parquet Variant array.
+    /// Infers a shredding schema from evenly spaced rows of a Parquet Variant array.
     /// Existing typed and residual values contribute equally to the bounded sample.
     pub fn infer_schema(
         &self,
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
-        let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
+        let rows = self.max_sampled_rows;
+        let sample = if array.len() <= rows {
+            array.clone()
+        } else {
+            // A sorted prefix can miss fields present in the rest of the chunk.
+            let indices = (0..rows)
+                .map(|i| ((i as u128 * array.len() as u128) / rows as u128) as usize);
+            array.filter(Mask::from_indices(array.len(), indices))?
+        };
         let mut chunks = Vec::new();
         collect_shreddable_chunks(sample, &mut chunks, ctx)?;
         if let Some(schema) = &self.overrides {
