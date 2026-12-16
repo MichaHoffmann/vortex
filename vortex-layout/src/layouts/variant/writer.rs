@@ -41,6 +41,7 @@ use super::Variant;
 use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
+use super::sample::policy_input;
 use super::sample::sample_prefix;
 use super::sample::sample_rows;
 use crate::LayoutRef;
@@ -82,7 +83,7 @@ impl VariantStrategy {
         }
     }
 
-    /// Applies a schema policy to unshredded batches of this Variant stream.
+    /// Applies a schema policy to eligible batches of this Variant stream.
     pub fn with_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
         self.shredding = Some(policy);
         self
@@ -114,6 +115,7 @@ impl LayoutStrategy for VariantStrategy {
         let dtype = stream.dtype().clone();
         let mut stream = SamplingStream::new(stream);
         let policy = self.shredding.as_deref();
+        let reshred = policy.is_some_and(VariantShreddingPolicy::reshred);
         let mut pending_sample = policy.and_then(|policy| policy.sample_rows(0, None));
         let mut schema: Option<DType> = None;
         let mut run_rows: u64 = 0;
@@ -131,7 +133,7 @@ impl LayoutStrategy for VariantStrategy {
                 .optimize_ctx(&exec)?
                 .execute::<VariantArray>(&mut exec)?;
             if let Some(policy) = policy
-                && let Some(input) = VariantShred::shreddable_input(&variant, &mut exec)?
+                && let Some(input) = policy_input(&variant, reshred, &mut exec)?
             {
                 variant = input;
                 if let Some(rows) = pending_sample.take() {
@@ -148,8 +150,8 @@ impl LayoutStrategy for VariantStrategy {
                         drop(variant);
                         let sample_eof = eof.split_off();
                         let sample = sample_prefix(
-                            (chunk, defined),
-                            sample,
+                            reshred,
+                            (chunk, defined, sample),
                             rows,
                             &mut stream,
                             sample_eof,
@@ -162,8 +164,10 @@ impl LayoutStrategy for VariantStrategy {
                     }
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
-                if let Some(active_schema) = &schema {
-                    variant = VariantShred::try_new(variant.into_array(), active_schema.clone())?
+                if schema.is_some() || variant.shredded().is_some() {
+                    // A missing schema folds typed values back into unshredded storage.
+                    let target = schema.as_ref().unwrap_or(&dtype);
+                    variant = VariantShred::try_new(variant.into_array(), target.clone())?
                         .into_array()
                         .execute::<VariantArray>(&mut exec)?;
                 }
