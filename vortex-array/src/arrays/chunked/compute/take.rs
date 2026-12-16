@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use itertools::Itertools;
+use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
@@ -27,6 +28,7 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::Slice;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::Variant;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -34,6 +36,7 @@ use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::builtins::ArrayBuiltins;
@@ -198,13 +201,6 @@ fn take_chunked(
         return take_chunked_sorted(array, indices_values);
     }
 
-    // `VariantBuilder` can emit a `VariantArray` whose `core_storage` is still a `ChunkedArray`
-    // when chunks have incompatible shredding schemas, so a post-flatten `flat.take(final_take)`
-    // would recurse back into `take_chunked`. Materialize runs directly in output order instead.
-    if array.dtype().is_variant() {
-        return take_chunked_in_order(array, &indices, indices_mask);
-    }
-
     // For a small unsorted fixed-size-list take over a small number of chunks, sorting has lower
     // fixed overhead and lets the nested elements filter in source order. Larger, monotonic, and
     // non-nested takes use bucketing.
@@ -259,9 +255,27 @@ fn take_chunked(
     let mut final_take =
         (!monotonic || indices.dtype().is_nullable()).then(|| BufferMut::<u64>::zeroed(n));
     let mut grouped_position = 0u64;
+    let mut unpadded = None;
 
     for (chunk_idx, bucket) in buckets.into_iter().enumerate() {
         if bucket.is_empty() {
+            continue;
+        }
+
+        // Missing shredded fields are padded with SQL-null Variant chunks. Mixing
+        // these constants into the core would force a chunk per output run. Carry
+        // them in the reorder mask instead, preserving the other chunks' storage.
+        if final_take.is_some()
+            && array.dtype().is_variant()
+            && array
+                .chunk(chunk_idx)
+                .as_constant()
+                .is_some_and(Scalar::is_null)
+        {
+            let mask = unpadded.get_or_insert_with(|| BitBufferMut::new_set(n));
+            for (_, position) in bucket {
+                mask.unset(position);
+            }
             continue;
         }
 
@@ -279,6 +293,9 @@ fn take_chunked(
         flattener.push(array.chunk(chunk_idx).take(local_indices)?, ctx)?;
     }
 
+    if unpadded.is_some() && grouped_position == 0 {
+        return Ok(ConstantArray::new(Scalar::null(array.dtype().clone()), n).into_array());
+    }
     // TODO(joe): can we relax this.
     let flat = flattener.finish(array.dtype(), ctx)?;
 
@@ -288,9 +305,23 @@ fn take_chunked(
         return Ok(flat);
     };
 
-    // A single take restores original order and expands duplicates. Carrying the original index
-    // validity makes null indices produce null outputs.
-    let take_validity = Validity::from_mask(indices_mask, indices.dtype().nullability());
+    // Grouping compatible Variant storage avoids building one shredded tree per output run.
+    // If the builder couldn't merge the cores, reordering the chunked core could recurse
+    // into this same take. Only then fall back to gathering runs in output order.
+    if let Some(variant) = flat.as_opt::<Variant>()
+        && variant.core_storage().is::<Chunked>()
+    {
+        return take_chunked_in_order(array, &indices, indices_mask);
+    }
+
+    // A single take restores original order and expands duplicates.
+    let take_validity = match unpadded {
+        Some(mask) => Validity::from_mask(
+            &indices_mask & &Mask::from(mask.freeze()),
+            array.dtype().nullability(),
+        ),
+        None => Validity::from_mask(indices_mask, indices.dtype().nullability()),
+    };
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
 }
 
@@ -2198,6 +2229,32 @@ mod tests {
         )
         .unwrap();
         test_take_conformance(&arr.into_array(), &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn test_take_variant_padding_preserves_defined_variant_nulls() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let absent = Scalar::null(DType::Variant(Nullability::Nullable));
+        let present = Scalar::variant(Scalar::null(DType::Null)).into_nullable();
+        let array = ChunkedArray::from_iter([
+            ConstantArray::new(absent.clone(), 2).into_array(),
+            ConstantArray::new(present.clone(), 2).into_array(),
+        ])
+        .into_array();
+        let indices = PrimitiveArray::from_option_iter([Some(3u64), None, Some(1), Some(3)]);
+        let taken = array
+            .clone()
+            .take(indices.into_array())?
+            .execute::<VariantArray>(&mut ctx)?;
+        let expected = ChunkedArray::from_iter([
+            ConstantArray::new(present.clone(), 1).into_array(),
+            ConstantArray::new(absent.clone(), 2).into_array(),
+            ConstantArray::new(present, 1).into_array(),
+        ]);
+        assert_arrays_eq!(taken, expected, &mut ctx);
+        let padding = array.take(buffer![1u64, 0, 1].into_array())?;
+        assert_arrays_eq!(padding, ConstantArray::new(absent, 3), &mut ctx);
+        Ok(())
     }
 
     #[test]

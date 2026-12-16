@@ -24,14 +24,14 @@ use super::shredding_type;
 use crate::ParquetVariant;
 use crate::ParquetVariantArraySlotsExt;
 
-/// Unification moves shadowed fields into the residual and masks the object on
-/// those rows. Only reuse columns if every valid row is still a typed object.
+/// Reuse columns only when every valid row is still a typed object. Unification
+/// can mask rows whose conflicting fields had to move into the residual.
 pub(super) fn try_reshred_object(
     array: ArrayView<'_, ParquetVariant>,
     target: &Fields,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let Some(object) = array.typed_value().and_then(|t| t.as_opt::<Struct>()) else {
+    let Some(object) = array.typed_value().filter(|t| t.dtype().is_struct()) else {
         return Ok(None);
     };
     let validity = array.validity()?;
@@ -39,6 +39,8 @@ pub(super) fn try_reshred_object(
         return Ok(None);
     }
 
+    // Executing a chunked struct transposes its children without decoding the leaves.
+    let object = object.clone().execute::<StructArray>(ctx)?;
     let mut kept = BTreeMap::new();
     let mut added = Vec::new();
     for field in target {
@@ -110,9 +112,10 @@ pub(super) fn try_reshred_object(
 /// A matching leaf may still have values in its own residual. Nested columns
 /// require the same check at every level, so leave them to the general path.
 fn reusable(column: &ArrayRef, target: &DataType, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    let Some(wrapper) = column.as_opt::<Struct>() else {
+    if !column.dtype().is_struct() || !column.all_valid(ctx)? {
         return Ok(false);
-    };
+    }
+    let wrapper = column.clone().execute::<StructArray>(ctx)?;
     let Some(typed) = wrapper.unmasked_field_by_name_opt("typed_value") else {
         return Ok(false);
     };

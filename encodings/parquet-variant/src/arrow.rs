@@ -79,6 +79,8 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::array::parquet_typed_value_from_logical_shredded_with_mode;
 use crate::builder::StorageBuilder;
 use crate::extract::find_object_field_conflicts;
+
+mod promote;
 use crate::shred::prepare_unshredding;
 
 /// Arrow canonical extension name for Parquet Variant storage.
@@ -465,7 +467,8 @@ fn ensure_no_shadowed_residual_rows(
 }
 
 /// Parquet Variant forbids a residual object in `value` from repeating a field in `typed_value`.
-/// Merges conflicting rows into `value` and masks `typed_value` on those rows.
+/// Promote shadowed strings when possible. Otherwise merge conflicting rows
+/// into `value` and mask `typed_value` on those rows.
 fn resolve_shadowed_residual_rows(
     storage: &ArrayView<'_, ParquetVariant>,
     typed_value: ArrayRef,
@@ -485,6 +488,17 @@ fn resolve_shadowed_residual_rows(
             Some(residual.into_array()),
             typed_value,
         ));
+    }
+
+    if let Some((value, typed)) = promote::shadowed_strings(
+        &typed_value,
+        &residual,
+        &residual_valid,
+        &row_metadata,
+        &conflict_rows,
+        ctx,
+    )? {
+        return Ok((storage.metadata().clone(), Some(value), typed));
     }
 
     let len = value.len();

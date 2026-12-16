@@ -15,6 +15,7 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
@@ -41,6 +42,7 @@ use super::shred;
 use crate::InferredShredding;
 use crate::ParquetVariant;
 use crate::ParquetVariantArraySlotsExt;
+use crate::unify_variant_shredding;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -238,6 +240,35 @@ fn presence_threshold_is_inclusive() -> VortexResult<()> {
         sparse.infer_schema(&raw, &mut SESSION.create_execution_ctx())?,
         Some(object(&[("edge", utf8()), ("job", utf8()), ("rare", utf8())]))
     );
+    Ok(())
+}
+
+#[test]
+fn ranks_complete_columns_and_residual_fields_together() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some(r#"{"a":"longer","z":"x"}"#),
+        Some(r#"{"a":"longer"}"#),
+        Some(r#"{"z":"y"}"#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let a = object(&[("a", utf8())]);
+    let z = object(&[("z", utf8())]);
+    // Both occur in two of three valid rows. The shorter strings win regardless
+    // of which field is already typed, or whether there is a residual at all.
+    let policy = InferredShredding::default()
+        .with_min_presence_percent(66)
+        .with_max_fields(1);
+    for schema in [a, z.clone(), object(&[("a", utf8()), ("z", utf8())])] {
+        let typed = shred_into(raw.clone(), schema)?;
+        assert_eq!(policy.infer_schema(&typed, &mut ctx)?, Some(z.clone()));
+        let excluded = policy.clone().with_excluded_paths([VariantPath::field("z")]);
+        assert_eq!(
+            excluded.infer_schema(&typed, &mut ctx)?,
+            Some(object(&[("a", utf8())]))
+        );
+    }
     Ok(())
 }
 
@@ -509,6 +540,50 @@ fn unifies_shadowed_fields_with_missing_typed_field_ids() -> VortexResult<()> {
 }
 
 #[test]
+fn interleaved_take_merges_wrapped_storage() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let typed = shred_into(raw.clone(), object(&[("kind", utf8())]))?;
+    let typed = typed.as_::<Variant>();
+    // File scans can return an already canonicalized unshredded core.
+    let core = VariantArray::try_new(typed.core_storage().clone(), None)?;
+    let wrapped = VariantArray::try_new(core.into_array(), typed.shredded().cloned())?.into_array();
+    let chunks = ChunkedArray::from_iter([wrapped.slice(0..2)?, wrapped.slice(2..4)?]);
+    let indices = PrimitiveArray::from_iter([3u64, 0, 2, 1, 3, 0]).into_array();
+    let taken = chunks
+        .into_array()
+        .take(indices.clone())?
+        .execute::<VariantArray>(&mut ctx)?;
+    assert!(taken.core_storage().is::<ParquetVariant>());
+    assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn infers_and_reshreds_reblocked_objects() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let kind = object(&[("kind", utf8())]);
+    let typed = shred_into(raw.clone(), kind.clone())?;
+    let reblocked = ChunkedArray::from_iter([typed.slice(0..2)?, typed.slice(2..4)?])
+        .into_array()
+        .execute::<VariantArray>(&mut ctx)?
+        .into_array();
+    let policy = InferredShredding::default();
+    assert_eq!(
+        policy.infer_schema(&reblocked, &mut ctx)?,
+        inferred(&policy)?
+    );
+    let same = shred_into(reblocked, kind)?;
+    assert_arrays_eq!(same, raw, &mut ctx);
+
+    // A field's own residual changes what can safely be inferred from its typed child.
+    let mixed = shred_into(raw.clone(), object(&[("mixed", utf8())]))?;
+    assert_eq!(policy.infer_schema(&mixed, &mut ctx)?, inferred(&policy)?);
+    Ok(())
+}
+
+#[test]
 fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let raw = variants()?;
@@ -531,6 +606,72 @@ fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
     assert_eq!(shredded_names(result.clone())?, ["kind"]);
     assert!(typed_field(&result, "kind")?.all_valid(&mut ctx)?);
     assert_arrays_eq!(result, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn interleaved_strings_keep_typed_objects_across_schema_changes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"job":"a","rack":"one","region":"west","extra":{"key":1}}"#,
+        r#"{"job":"b"}"#,
+        r#"{"job":"c","rack":"two","region":"east"}"#,
+        r#"{"job":"d","region":"north"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let left = shred_into(
+        raw.slice(0..2)?,
+        object(&[("job", utf8()), ("rack", utf8())]),
+    )?;
+    let right = shred_into(
+        raw.slice(2..4)?,
+        object(&[("job", utf8()), ("region", utf8())]),
+    )?;
+    let indices = PrimitiveArray::from_iter([2u64, 0, 3, 1, 0, 2]).into_array();
+    let mixed = ChunkedArray::from_iter([left, right])
+        .into_array()
+        .take(indices.clone())?
+        .execute::<VariantArray>(&mut ctx)?
+        .into_array();
+    let storage = unify_variant_shredding(mixed.clone(), &mut ctx)?;
+    let typed = storage.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(typed.all_valid(&mut ctx)?);
+    let policy = InferredShredding::default().with_max_fields(usize::MAX);
+    let expected = raw.take(indices)?;
+    let schema = policy.infer_schema(&mixed, &mut ctx)?.unwrap();
+    assert_eq!(
+        schema,
+        object(&[("job", utf8()), ("rack", utf8()), ("region", utf8())])
+    );
+    assert_arrays_eq!(shred_into(mixed, schema)?, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn interleaved_shadowed_non_strings_keep_their_types() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"job":"a","rack":"one"}"#,
+        r#"{"job":"b","rack":null}"#,
+        r#"{"job":"c","rack":42}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let target = object(&[("job", utf8()), ("rack", utf8())]);
+    let left = shred_into(raw.slice(0..1)?, target.clone())?;
+    let right = shred_into(raw.slice(1..3)?, object(&[("job", utf8())]))?;
+    let indices = PrimitiveArray::from_option_iter([Some(2u64), Some(0), None, Some(1), Some(0)])
+        .into_array();
+    let mixed = ChunkedArray::from_iter([left, right])
+        .into_array()
+        .take(indices.clone())?
+        .execute::<VariantArray>(&mut ctx)?
+        .into_array();
+    let policy = InferredShredding::default().with_max_fields(usize::MAX);
+    assert_eq!(
+        policy.infer_schema(&mixed, &mut ctx)?,
+        Some(object(&[("job", utf8())]))
+    );
+    assert_arrays_eq!(shred_into(mixed, target)?, raw.take(indices)?, &mut ctx);
     Ok(())
 }
 

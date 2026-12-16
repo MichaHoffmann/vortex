@@ -204,6 +204,7 @@ impl InferredShredding {
                 metadata: array.metadata(),
                 remaining_nodes: &mut remaining_nodes,
                 max_depth: self.max_depth,
+                rank_fields: self.max_fields != usize::MAX,
                 ctx,
             }
             .observe(&mut root, &valid, array.value(), array.typed_value(), 0)?;
@@ -214,19 +215,21 @@ impl InferredShredding {
         let mut fields = Vec::new();
         root.collect(&mut Vec::new(), min_rows.max(1), &mut fields);
 
-        // Prefer shorter values when coverage ties, then break ties deterministically.
-        fields.sort_by(|a, b| {
-            b.1.rows
-                .cmp(&a.1.rows)
-                .then_with(|| a.1.bytes.cmp(&b.1.bytes))
-                .then_with(|| a.0.cmp(&b.0))
-        });
         let mut selected = Selected::default();
         let pinned = self
             .overrides
             .as_ref()
             .map_or(0, |dtype| selected.pin(dtype));
         let mut remaining = self.max_fields.saturating_sub(pinned);
+        // Prefer shorter values when coverage ties, then break ties deterministically.
+        if fields.len() > remaining {
+            fields.sort_by(|a, b| {
+                b.1.rows
+                    .cmp(&a.1.rows)
+                    .then_with(|| a.1.bytes.cmp(&b.1.bytes))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
         for (path, candidate) in fields {
             if remaining == 0 {
                 break;
@@ -343,6 +346,7 @@ struct Sample<'a> {
     metadata: &'a ArrayRef,
     remaining_nodes: &'a mut usize,
     max_depth: usize,
+    rank_fields: bool,
     ctx: &'a mut ExecutionCtx,
 }
 
@@ -409,6 +413,12 @@ impl Sample<'_> {
                 }
             }
             DType::Utf8(_) => {
+                // Byte lengths only break ties for a finite field budget. Avoid
+                // decoding compressed strings just to measure them otherwise.
+                if !self.rank_fields {
+                    node.observe_scalar(typed.dtype().as_nullable(), rows, 0);
+                    return Ok(());
+                }
                 // String lengths are in the views, even for out-of-line values.
                 let strings = typed.clone().execute::<VarBinViewArray>(self.ctx)?;
                 let bytes = strings
